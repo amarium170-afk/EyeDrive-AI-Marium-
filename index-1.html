@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Eye Car (phone)</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#fff;font-family:sans-serif;overflow:hidden}
+  #v{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);opacity:.35}
+  #dot{position:fixed;width:44px;height:44px;border-radius:50%;background:#ff0;border:3px solid #000;
+       transform:translate(-50%,-50%);display:none;z-index:5}
+  #top{position:fixed;top:0;left:0;right:0;padding:10px;text-align:center;z-index:6}
+  #msg{font-size:17px;color:#0ff;min-height:44px}
+  #sub{font-size:14px;color:#ccc;min-height:20px}
+  #cmd{position:fixed;top:42%;left:0;right:0;text-align:center;font-size:90px;z-index:4}
+  #bar{position:fixed;bottom:0;left:0;right:0;padding:10px;text-align:center;z-index:6}
+  button{font-size:17px;padding:13px 16px;margin:4px;border:0;border-radius:12px;background:#2a7;color:#fff}
+  #arm.on{background:#d33}
+  label{font-size:13px}
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<div id="dot"></div>
+<div id="top"><div id="msg">Press START CAMERA</div><div id="sub"></div></div>
+<div id="cmd"></div>
+<div id="bar">
+  <button id="car">CONNECT CAR</button>
+  <button id="start">START CAMERA</button>
+  <button id="cal" style="display:none">RECALIBRATE</button>
+  <button id="arm" style="display:none">START DRIVING</button><br>
+  <label><input type="checkbox" id="swap"> swap left/right</label>
+</div>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+
+const DIRECTIONS = ["CENTER", "LEFT", "RIGHT", "UP", "DOWN"];
+const READY_SECONDS = 2.5, SECONDS_PER_TARGET = 3.0, SKIP_SECONDS = 0.5;
+const MIN_SAMPLES = 15, MIN_ACCURACY = 0.85, TRIES = 3;
+const FEATURE_ALPHA = 0.5, VOTE_WINDOW = 7, VOTE_NEEDED = 5;
+// FIX: natural blink ~3 frames, so need 4 closed frames; DEFAULT raised a little
+const CLOSED_FRAMES_REQUIRED = 4, DEFAULT_BLINK_CLOSED = 0.65;
+// FIX: looking DOWN raises the blink score, so calibration must not discard those frames too early
+const CAL_BLINK_SKIP = 0.65;
+const LEFT_IRIS = [468,469,470,471,472], RIGHT_IRIS = [473,474,475,476,477];
+const CAR_CMD = { CENTER: "S", LEFT: "L", RIGHT: "R", UP: "F", DOWN: "B" };
+
+const $ = id => document.getElementById(id);
+const video = $("v"), dot = $("dot"), msg = $("msg"), sub = $("sub"), cmdEl = $("cmd");
+const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m-1] + s[m]) / 2; };
+
+let landmarker = null, calib = null, armed = false;
+let lastTs = -1, lastVideoTime = -1;
+let command = "S", updated = 0, inflight = false;
+let cal = null;
+let resultUntil = 0, resultMsg = "", resultSub = "", nextAfterResult = null;
+let smooth = null, votes = [], gaze = "CENTER", closedFrames = 0;
+
+try { calib = JSON.parse(localStorage.getItem("eyecar_calib")); } catch (e) {}
+
+const SVC = "6e400001-b5a3-f393-e0a9-e50e24dcca9e", CHR = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+let bleChar = null;
+
+$("car").onclick = async () => {
+  try {
+    if (!navigator.bluetooth) { msg.textContent = "Bluetooth not available. Use Chrome on Android."; return; }
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
+    dev.addEventListener("gattserverdisconnected", () => { bleChar = null; $("car").textContent = "CONNECT CAR"; });
+    const server = await dev.gatt.connect();
+    const svc = await server.getPrimaryService(SVC);
+    bleChar = await svc.getCharacteristic(CHR);
+    $("car").textContent = "CAR CONNECTED";
+  } catch (e) { msg.textContent = "Car error: " + e.message; }
+};
+
+setInterval(async () => {
+  if (!bleChar || inflight) return;
+  const c = (performance.now() - updated < 400) ? command : "S";
+  inflight = true;
+  try { await bleChar.writeValueWithoutResponse(new TextEncoder().encode(c)); } catch (e) {}
+  inflight = false;
+}, 120);
+
+function extract(result) {
+  const p = result.faceLandmarks[0];
+  const s = {};
+  for (const b of result.faceBlendshapes[0].categories) s[b.categoryName] = b.score;
+  const g = n => s[n] || 0;
+  const sideRatio = (iris, outer, inner) => {
+    const ix = iris.reduce((a, i) => a + p[i].x, 0) / iris.length;
+    const center = (p[outer].x + p[inner].x) / 2;
+    const w = p[inner].x - p[outer].x;
+    return Math.abs(w) > 1e-4 ? (ix - center) / w : 0;
+  };
+  const hLm = (sideRatio(LEFT_IRIS, 33, 133) + sideRatio(RIGHT_IRIS, 362, 263)) / 2;
+  const hBs = ((g("eyeLookOutLeft") + g("eyeLookInRight")) - (g("eyeLookInLeft") + g("eyeLookOutRight"))) / 2;
+  const vBs = (g("eyeLookUpLeft") + g("eyeLookUpRight")) / 2 - (g("eyeLookDownLeft") + g("eyeLookDownRight")) / 2;
+  return { blink: (g("eyeBlinkLeft") + g("eyeBlinkRight")) / 2, features: [hLm, hBs, vBs] };
+}
+
+function classify(f, c) {
+  let best = "CENTER", bestD = 1e9;
+  for (const d of DIRECTIONS) {
+    let sum = 0;
+    for (let i = 0; i < 3; i++) sum += ((f[i] - c.centroids[d][i]) / c.spread[i]) ** 2;
+    if (sum < bestD) { bestD = sum; best = d; }
+  }
+  return best;
+}
+
+function startCalibration(attempt = 1) {
+  cal = { attempt, step: 0, t0: performance.now(), samples: {}, blinkMax: {} };
+  for (const d of DIRECTIONS) { cal.samples[d] = []; cal.blinkMax[d] = 0; }
+  command = "S"; armed = false; updateArmButton();
+  $("cal").style.display = "none"; $("arm").style.display = "none";
+}
+
+function placeDot(d) {
+  const w = innerWidth, h = innerHeight;
+  // FIX: UP/DOWN dots moved so they are not hidden behind the text / buttons
+  const pos = { CENTER: [w/2, h/2], LEFT: [40, h/2], RIGHT: [w-40, h/2], UP: [w/2, 125], DOWN: [w/2, h-150] }[d];
+  dot.style.left = pos[0] + "px"; dot.style.top = pos[1] + "px"; dot.style.display = "block";
+}
+
+function finishCalibration() {
+  dot.style.display = "none";
+  for (const d of DIRECTIONS) {
+    if (cal.samples[d].length < MIN_SAMPLES) {
+      return showResult(false, `Too few samples for ${d}. Improve light, hold phone still.`);
+    }
+  }
+  const centroids = {};
+  for (const d of DIRECTIONS) centroids[d] = [0, 1, 2].map(i => median(cal.samples[d].map(f => f[i])));
+  const spread = [0, 1, 2].map(i => {
+    const v = DIRECTIONS.map(d => centroids[d][i]);
+    const r = Math.max(...v) - Math.min(...v);
+    return r < 1e-3 ? 1.0 : r;
+  });
+  const closed = Math.min(0.90, Math.max(DEFAULT_BLINK_CLOSED, Math.max(...Object.values(cal.blinkMax)) + 0.20));
+  const c = { centroids, spread, blink_closed: closed };
+
+  const acc = {}, weak = [];
+  for (const d of DIRECTIONS) {
+    acc[d] = cal.samples[d].filter(f => classify(f, c) === d).length / cal.samples[d].length;
+    if (acc[d] < MIN_ACCURACY) weak.push(d);
+  }
+  const accText = DIRECTIONS.map(d => `${d} ${Math.round(acc[d] * 100)}%`).join("  ");
+  if (weak.length) {
+    try { localStorage.removeItem("eyecar_calib"); } catch (e) {}
+    return showResult(false, "Weak: " + weak.join(", ") + "\n" + accText);
+  }
+  calib = c;
+  try { localStorage.setItem("eyecar_calib", JSON.stringify(c)); } catch (e) {}
+  showResult(true, accText);
+}
+
+function showResult(ok, detail) {
+  const attempt = cal.attempt;
+  cal = null;
+  resultUntil = performance.now() + 4000;
+  resultMsg = ok ? "CALIBRATION OK" : "CALIBRATION POOR - NOT SAVED";
+  resultSub = detail;
+  nextAfterResult = ok ? () => endCalibrationUI()
+    : (attempt < TRIES ? () => startCalibration(attempt + 1) : () => endCalibrationUI());
+}
+
+function endCalibrationUI() {
+  $("cal").style.display = "";
+  if (calib) $("arm").style.display = "";
+  smooth = null; votes = []; gaze = "CENTER"; closedFrames = 0;
+}
+
+function resetTracking() { smooth = null; votes = []; closedFrames = 0; }
+
+function loop() {
+  requestAnimationFrame(loop);
+  const now = performance.now();
+
+  if (resultUntil) {
+    msg.textContent = resultMsg; sub.style.whiteSpace = "pre-line"; sub.textContent = resultSub;
+    command = "S"; updated = now;
+    if (now > resultUntil) { resultUntil = 0; const f = nextAfterResult; nextAfterResult = null; f && f(); }
+    return;
+  }
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+
+  lastTs = Math.max(lastTs + 1, Math.round(now));
+  const res = landmarker.detectForVideo(video, lastTs);
+  const info = (res.faceLandmarks && res.faceLandmarks.length && res.faceBlendshapes && res.faceBlendshapes.length)
+    ? extract(res) : null;
+
+  if (cal) {
+    const d = DIRECTIONS[cal.step], elapsed = (now - cal.t0) / 1000;
+    placeDot(d);
+    msg.textContent = `CALIBRATION ${cal.step + 1}/5 (try ${cal.attempt}/${TRIES}): look at the yellow dot (${d})`;
+    const recording = elapsed > READY_SECONDS + SKIP_SECONDS;
+    if (elapsed < READY_SECONDS) sub.textContent = `GET READY... ${(READY_SECONDS - elapsed).toFixed(1)}s - keep head still, move only eyes`;
+    else sub.textContent = `RECORDING... ${Math.max(0, READY_SECONDS + SECONDS_PER_TARGET - elapsed).toFixed(1)}s`;
+    if (!info) sub.textContent = "FACE NOT DETECTED";
+    else if (recording && info.blink < CAL_BLINK_SKIP) {
+      cal.samples[d].push(info.features);
+      cal.blinkMax[d] = Math.max(cal.blinkMax[d], info.blink);
+    }
+    command = "S"; updated = now; cmdEl.textContent = "";
+    if (elapsed >= READY_SECONDS + SECONDS_PER_TARGET) {
+      cal.step++; cal.t0 = now;
+      if (cal.step >= DIRECTIONS.length) finishCalibration();
+    }
+    return;
+  }
+
+  // FIX: after 3 failed calibrations calib is null and the old code crashed here every frame
+  if (!calib) {
+    msg.textContent = "NOT CALIBRATED - press RECALIBRATE";
+    sub.style.whiteSpace = "normal";
+    sub.textContent = "Tip: good light, hold phone still, move only your eyes";
+    command = "S"; updated = now; cmdEl.textContent = "■";
+    $("cal").style.display = "";
+    return;
+  }
+
+  sub.style.whiteSpace = "normal";
+  let drive = "S";
+  let dbg = "";
+  if (!info) {
+    resetTracking();
+    msg.textContent = "FACE NOT DETECTED - STOP"; sub.textContent = "";
+  } else {
+    closedFrames = info.blink > calib.blink_closed ? closedFrames + 1 : 0;
+    const eyesClosed = closedFrames >= CLOSED_FRAMES_REQUIRED;
+    const f = info.features;
+    smooth = smooth ? f.map((x, i) => FEATURE_ALPHA * x + (1 - FEATURE_ALPHA) * smooth[i]) : f;
+
+    if (!eyesClosed) {
+      votes.push(classify(smooth, calib));
+      if (votes.length > VOTE_WINDOW) votes.shift();
+      const counts = {};
+      for (const v of votes) counts[v] = (counts[v] || 0) + 1;
+      const [label, count] = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+      if (label !== gaze && count >= VOTE_NEEDED) gaze = label;
+      else if (votes.length < VOTE_NEEDED) gaze = label;
+    }
+    const ready = votes.length >= VOTE_NEEDED;
+    if (eyesClosed) { msg.textContent = "EYES CLOSED - STOP"; }
+    else { msg.textContent = (armed ? "DRIVING  " : "PAUSED  ") + "GAZE: " + gaze; }
+    if (armed && !eyesClosed && ready) {
+      drive = CAR_CMD[gaze];
+      if ($("swap").checked) drive = ({ L: "R", R: "L" })[drive] || drive;
+    }
+    // debug line: blink value, car connection, command being sent
+    sub.textContent = `blink ${info.blink.toFixed(2)} (stop > ${calib.blink_closed.toFixed(2)}) | car ${bleChar ? "OK" : "NOT CONNECTED"} | send ${drive}`;
+  }
+  command = drive; updated = now;
+  cmdEl.textContent = { F: "▲", B: "▼", L: "◀", R: "▶", S: "■" }[command];
+}
+
+function updateArmButton() {
+  $("arm").textContent = armed ? "STOP DRIVING" : "START DRIVING";
+  $("arm").className = armed ? "on" : "";
+}
+
+$("start").onclick = async () => {
+  try {
+    msg.textContent = "Loading face model (needs internet once)...";
+    const fileset = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    const opts = d => ({
+      baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate: d },
+      runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true });
+    try { landmarker = await FaceLandmarker.createFromOptions(fileset, opts("GPU")); }
+    catch (e) { landmarker = await FaceLandmarker.createFromOptions(fileset, opts("CPU")); }
+    video.srcObject = await navigator.mediaDevices.getUserMedia(
+      { video: { facingMode: "user", width: 640, height: 480 }, audio: false });
+    try { await navigator.wakeLock.request("screen"); } catch (e) {}
+    $("start").style.display = "none";
+    loop();
+    if (calib) { msg.textContent = "Saved calibration loaded."; endCalibrationUI(); }
+    else startCalibration();
+  } catch (e) { msg.textContent = "Error: " + e.message; }
+};
+$("cal").onclick = () => startCalibration();
+$("arm").onclick = () => { armed = !armed; updateArmButton(); };
+</script>
+</body>
+</html>
