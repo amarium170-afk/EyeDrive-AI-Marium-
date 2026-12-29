@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Eye Drive Car</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,sans-serif;background:#000;color:#ffd400;text-align:center;padding:12px}
+  h1{font-size:22px;margin:4px}
+  .row{display:flex;flex-wrap:wrap;justify-content:center;gap:14px;margin:10px auto;max-width:900px}
+  .card{background:#141414;border-radius:16px;padding:12px;flex:1 1 320px;max-width:440px}
+  .cam{position:relative;transform:scaleX(-1);min-height:220px;background:#000;border-radius:12px;overflow:hidden}
+  video,canvas{width:100%;display:block}
+  canvas{position:absolute;left:0;top:0}
+  button{font-size:15px;font-weight:600;padding:12px 16px;margin:5px;border:0;border-radius:10px;background:#ffd400;color:#000;cursor:pointer}
+  button:disabled{opacity:.45}
+  #k{background:#ffea70}
+  #stop{background:#000;color:#ffd400;border:3px solid #ffd400;font-size:18px;padding:12px 34px}
+  #pad{position:relative;aspect-ratio:1;border:2px solid #ffd400;border-radius:50%}
+  .lbl{position:absolute;color:#c9a800;font-size:15px}
+  #dot{position:absolute;width:44px;height:44px;margin:-22px;border-radius:50%;background:#ffd400;box-shadow:0 0 22px #ffd400;left:50%;top:50%;transition:left .08s,top .08s}
+  #cmd{font-size:30px;font-weight:700;margin:8px;min-height:40px}
+  #state{color:#c9a800}
+</style>
+</head>
+<body>
+<h1>Eye Drive Car</h1>
+<div>
+  <button id="cam">1. Start Camera</button>
+  <button id="center">2. Calibrate</button>
+  <button id="ble">3. Connect Car</button>
+  <button id="go">4. Start Car</button>
+</div>
+<div id="cmd">Start the camera</div>
+<div id="state">Car: OFF</div>
+<div class="row">
+  <div class="card"><div class="cam"><video id="v" autoplay playsinline muted></video><canvas id="ov"></canvas></div></div>
+  <div class="card"><div id="pad">
+    <span class="lbl" style="top:8px;left:0;right:0">FORWARD</span>
+    <span class="lbl" style="bottom:8px;left:0;right:0">BACKWARD</span>
+    <span class="lbl" style="left:8px;top:47%">LEFT</span>
+    <span class="lbl" style="right:8px;top:47%">RIGHT</span>
+    <div id="dot"></div>
+  </div></div>
+</div>
+<button id="k">K (blink)</button>
+<button id="stop">STOP</button>
+
+<script type="module">
+const SVC = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const CHR = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+const LIB = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+
+// ---- Settings ----
+const ON = 0.55, OFF = 0.4;           // command shuru / khatam hone ki had
+const HOLD_MS = 180;                  // itni der nazar tiki rahe tab command badlay
+const BLINK_MIN = 350, BLINK_MAX = 1500;  // jaan boojh kar blink (ms)
+
+const $ = id => document.getElementById(id);
+let landmarker, ch = null, running = false, busy = false;
+let cmd = 'S', closedAt = 0, pendingBlink = false, stopCount = 0;
+let cand = 'S', candAt = 0, calibrating = false, samples = null;
+let range = {left:0.45, right:0.45, up:0.3, down:0.3};
+let raw = {x:0, y:0}, zero = {x:0, y:0}, pos = {x:0, y:0};
+
+$('cam').onclick = async () => {
+  try {
+    $('cmd').textContent = "Loading...";
+    const {FaceLandmarker, FilesetResolver} = await import(LIB + "/vision_bundle.mjs");
+    const files = await FilesetResolver.forVisionTasks(LIB + "/wasm");
+    landmarker = await FaceLandmarker.createFromOptions(files, {
+      baseOptions: {modelAssetPath: MODEL},
+      runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true
+    });
+    $('v').srcObject = await navigator.mediaDevices.getUserMedia({video:{facingMode:"user"}});
+    await $('v').play();
+    $('cam').disabled = true;
+    frame();
+  } catch (e) { $('cmd').textContent = "Camera error: " + e.message; }
+};
+
+const wait = ms => new Promise(f => setTimeout(f, ms));
+$('center').onclick = async () => {
+  if (!landmarker) { $('cmd').textContent = "Start the camera first"; return; }
+  calibrating = true; running = false; stopCount = 3;
+  const got = {};
+  const steps = [['mid',"Look at the CENTER"],['up',"Look UP"],['down',"Look DOWN"],['left',"Look LEFT"],['right',"Look RIGHT"]];
+  for (const [name, text] of steps) {
+    $('cmd').textContent = text;
+    await wait(1000);
+    samples = [];
+    await wait(1200);
+    if (samples.length < 5) { $('cmd').textContent = "Please calibrate again"; samples = null; calibrating = false; return; }
+    got[name] = {x: samples.reduce((a, p) => a + p.x, 0) / samples.length,
+                 y: samples.reduce((a, p) => a + p.y, 0) / samples.length};
+    samples = null;
+  }
+  zero = got.mid;
+  range = {left: Math.max(0.1, zero.x - got.left.x), right: Math.max(0.1, got.right.x - zero.x),
+           up: Math.max(0.08, zero.y - got.up.y), down: Math.max(0.08, got.down.y - zero.y)};
+  calibrating = false;
+  $('cmd').textContent = "Calibration complete";
+};
+
+$('ble').onclick = async () => {
+  try {
+    const dev = await navigator.bluetooth.requestDevice({filters:[{name:"EyeCar"}], optionalServices:[SVC]});
+    dev.addEventListener('gattserverdisconnected', () => { ch = null; stopCar(); $('ble').textContent = "3. Connect Car"; });
+    const server = await dev.gatt.connect();
+    ch = await (await server.getPrimaryService(SVC)).getCharacteristic(CHR);
+    $('ble').textContent = "Car connected";
+  } catch (e) { $('cmd').textContent = "Bluetooth error: " + e.message; }
+};
+
+async function send(c) {
+  if (!ch || busy) return false;
+  busy = true;
+  try { await ch.writeValueWithoutResponse(new TextEncoder().encode(c)); return true; }
+  catch (e) { return false; }
+  finally { busy = false; }
+}
+
+$('go').onclick = () => {
+  if (!ch) { $('cmd').textContent = "Connect the car first"; return; }
+  running = true; pendingBlink = false; cmd = 'S'; $('state').textContent = "Car: ON";
+};
+function stopCar() { running = false; pendingBlink = false; stopCount = 3; $('state').textContent = "Car: OFF"; }
+$('stop').onclick = stopCar;
+function blinkK() {
+  if (running) pendingBlink = true;
+  $('state').textContent = running ? "K sent" : "K received, car is OFF";
+}
+$('k').onclick = blinkK;
+addEventListener('keydown', e => {
+  if (e.key.toLowerCase() === 'k' && !e.repeat) blinkK();
+  if (e.code === 'Space') { e.preventDefault(); stopCar(); }
+});
+
+// har 0.2 sec par car ko command
+setInterval(async () => {
+  if (!running) { if (stopCount && await send('S')) stopCount--; return; }
+  if (pendingBlink) { if (await send('K')) pendingBlink = false; }
+  else send(cmd);
+}, 200);
+
+let lastTime = -1, lastSeen = 0;
+function frame() {
+  const v = $('v');
+  if (v.currentTime !== lastTime) {
+    lastTime = v.currentTime;
+    const now = performance.now();
+    const res = landmarker.detectForVideo(v, now);
+    drawEyes(res.faceLandmarks?.[0]);
+    if (res.faceBlendshapes?.length) { lastSeen = now; update(res.faceBlendshapes[0].categories, now); }
+  }
+  if (performance.now() - lastSeen > 400) { cmd = 'S'; closedAt = 0; $('cmd').textContent = "No face detected"; }
+  requestAnimationFrame(frame);
+}
+
+function drawEyes(marks) {
+  const c = $('ov'), v = $('v');
+  if (c.width !== v.videoWidth) { c.width = v.videoWidth; c.height = v.videoHeight; }
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, c.width, c.height);
+  if (!marks) return;
+  g.strokeStyle = "#ffd400"; g.lineWidth = 3;
+  for (const i of [468, 473]) {
+    g.beginPath(); g.arc(marks[i].x * c.width, marks[i].y * c.height, 9, 0, 7); g.stroke();
+  }
+}
+
+function update(list, now) {
+  const s = {};
+  for (const c of list) s[c.categoryName] = c.score;
+
+  // blink
+  const lid = (s.eyeBlinkLeft + s.eyeBlinkRight) / 2;
+  if (lid > 0.55 || (closedAt && lid > 0.35)) {
+    if (!closedAt) closedAt = now;
+    cmd = cand = 'S';
+    return;
+  }
+  if (closedAt) {
+    const d = now - closedAt;
+    closedAt = 0;
+    if (!calibrating && d > BLINK_MIN && d < BLINK_MAX) blinkK();
+  }
+  if (lid > 0.45) return;             // aadhi band aankh se ghalat command na aaye
+
+  // eyes ki direction (user ke hisaab se)
+  const left  = (s.eyeLookOutLeft + s.eyeLookInRight) / 2;
+  const right = (s.eyeLookInLeft + s.eyeLookOutRight) / 2;
+  const up    = (s.eyeLookUpLeft + s.eyeLookUpRight) / 2;
+  const down  = (s.eyeLookDownLeft + s.eyeLookDownRight) / 2;
+  raw = {x: right - left, y: down - up};
+
+  if (samples) samples.push(raw);
+  if (calibrating) return;
+
+  const clamp = n => Math.max(-1, Math.min(1, n));
+  const dx = raw.x - zero.x, dy = raw.y - zero.y;
+  const tx = clamp(dx / (dx < 0 ? range.left : range.right));
+  const ty = clamp(dy / (dy < 0 ? range.up : range.down));
+  pos = {x: pos.x * 0.6 + tx * 0.4, y: pos.y * 0.6 + ty * 0.4};
+
+  $('dot').style.left = (50 + pos.x * 38) + "%";
+  $('dot').style.top  = (50 + pos.y * 38) + "%";
+
+  const limit = cmd === 'S' ? ON : OFF;
+  let next = 'S';
+  if (Math.max(Math.abs(pos.x), Math.abs(pos.y)) > limit) {
+    if (Math.abs(pos.x) > Math.abs(pos.y)) next = pos.x < 0 ? 'L' : 'R';
+    else next = pos.y < 0 ? 'F' : 'B';
+  }
+  if (next !== cand) { cand = next; candAt = now; }
+  if (cand === 'S' || now - candAt > HOLD_MS) cmd = cand;
+
+  const names = {F:"FORWARD", B:"BACKWARD", L:"LEFT", R:"RIGHT", S:"STOP"};
+  $('cmd').textContent = names[cmd];
+}
+</script>
+</body>
+</html>
